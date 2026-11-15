@@ -57,7 +57,8 @@ function startMatch() {
   Object.assign(match, {
     active: true, running: true, over: false, clock: 0, half: 1,
     score: { home: 0, away: 0 }, shots: { home: 0, away: 0 }, possTime: { home: 0, away: 0 },
-    events: [], owner: null, poss: null, passTo: null, shot: null, lastTouch: null, lastPlayer: null,
+    events: [], owner: null, poss: null, passTo: null, shot: null, lastTouch: null, lastPlayer: null, cross: null, t: 0,
+    tally: { crosses: 0, throughBalls: 0, runs: 0, clearances: 0 }, looseTried: new Set(),
     noTouch: null, pause: 0, then: null, decide: 0, firstKick: Math.random() < 0.5 ? "home" : "away",
   });
   matchActive = true;
@@ -111,18 +112,20 @@ function step(dt) {
     return;
   }
   match.clock += dt * CLOCK_RATE;
+  match.t += dt;
   if (match.half === 1 && match.clock >= 45 * 60) return halfTime();
   if (match.clock >= 90 * 60) return fullTime();
   if (match.poss) match.possTime[match.poss] += dt;
   if (match.noTouch && (match.noTouch.t -= dt) <= 0) match.noTouch = null;
   moveBall(dt);
   if (checkBall()) return;
+  if (match.cross) crossFlight();
   movePlayers(dt);
-  if (match.owner) carrierThink(dt); else pickups();
+  if (match.owner) carrierThink(dt); else if (!match.cross) pickups();
   tackles(dt);
 }
 
-function restart(delay, fn) { match.kickoffTo = null; match.countdown = 0; match.owner = null; match.passTo = null; match.shot = null; match.pause = delay; match.then = fn; }
+function restart(delay, fn) { match.cross = null; match.cornerKick = false; clearRuns(); match.kickoffTo = null; match.countdown = 0; match.owner = null; match.passTo = null; match.shot = null; match.pause = delay; match.then = fn; }
 
 function halfTime() {
   match.half = 2; match.clock = 45 * 60;
@@ -188,15 +191,29 @@ function kickoff(side) {
 
 function giveBall(p) {
   match.owner = p; match.poss = p.side; match.lastTouch = p.side; match.lastPlayer = p;
-  match.passTo = null; match.shot = null;
+  match.passTo = null; match.shot = null; match.cross = null;
   state.ball.vx = state.ball.vy = 0;
-  p.dx = p.dy = undefined;
+  p.dx = p.dy = undefined; p.run = null;
   match.decide = 0.15 + Math.random() * 0.2; // move the ball on quickly after receiving it
 }
 
 function release(p) {
   match.owner = null; match.lastTouch = p.side; match.lastPlayer = p;
   match.noTouch = { p, t: 0.3 };
+}
+// Knock the ball loose: it squirts off in a random direction (often out of play near the lines)
+function deflect(p, minSpeed, maxSpeed, angle) {
+  const b = state.ball, v = minSpeed + Math.random() * (maxSpeed - minSpeed);
+  if (angle === undefined) {
+    // near a touchline, a ball knocked loose usually squirts towards it
+    const nearLine = Math.abs(b.y - 34) > 22;
+    angle = nearLine && Math.random() < 0.75 ? Math.atan2(Math.sign(b.y - 34), gauss() * 0.5) : Math.random() * Math.PI * 2;
+  }
+  release(p);
+  match.passTo = null; match.shot = null; match.cross = null;
+  b.vx = Math.cos(angle) * v; b.vy = Math.sin(angle) * v;
+  match.noTouch = { p, t: 0.25 };
+  match.looseTried = new Set();
 }
 
 // ---------- ball ----------
@@ -222,9 +239,15 @@ function checkBall() {
     s.resolved = true;
     if (Math.abs(b.y - 34) < GOAL_HALF) {
       const gk = keeperOf(otherSide(s.side));
-      const save = clamp(0.64 + (attr(gk, "ovr") - 70) / 110 - (attr(s.by, "shooting") - 70) / 160 + (s.dist - 16) / 60, 0.15, 0.92);
+      const save = clamp(0.68 + (s.header ? 0.12 : 0) + (attr(gk, "ovr") - 70) / 110 - (attr(s.by, "shooting") - 70) / 160 + (s.dist - 16) / 60, 0.15, 0.92);
       if (Math.random() < save) {
         addEvent(`${minute()}' Save! ${gk.name} keeps out ${s.by.name}.`);
+        if (Math.random() < 0.4) { // parried wide, usually behind for a corner
+          const side = Math.sign(b.y - 34) || (Math.random() < 0.5 ? -1 : 1);
+          gk.x = goalX(s.side) - dirOf(s.side) * 1.5;
+          deflect(gk, 8, 14, Math.atan2(side * (0.8 + Math.random()), dirOf(s.side) * (0.2 + Math.random() * 0.8)));
+          return false;
+        }
         gk.x = goalX(s.side) - dirOf(s.side) * 1.5; gk.y = clamp(b.y, 31, 37);
         giveBall(gk);
         restart(1, () => giveBall(gk));
@@ -269,8 +292,18 @@ function corner(side, y) {
     const spot = { x: goalX(side) - dirOf(side) * 0.5, y };
     const taker = squadList(side).filter(p => p.pos !== "GK").sort((a, b) => dist(a, spot) - dist(b, spot))[0];
     taker.x = spot.x; taker.y = spot.y;
+    // Attackers crowd the box, each picked up by a defender standing goal-side
+    const gx = goalX(side), d = dirOf(side);
+    const attackers = squadList(side).filter(p => p !== taker && p.pos !== "GK").sort((a, z) => attr(z, "physical") - attr(a, "physical")).slice(0, 5);
+    const markers = squadList(otherSide(side)).filter(p => p.pos !== "GK");
+    attackers.forEach((a, i) => {
+      a.x = gx - d * (6 + Math.random() * 8); a.y = 34 + (i - 2) * 4 + gauss();
+      const m = markers.sort((p, q) => dist(p, a) - dist(q, a))[0];
+      if (m) { m.x = a.x + d * 1; m.y = a.y + 0.6; markers.splice(markers.indexOf(m), 1); }
+    });
     giveBall(taker);
-    match.decide = 0.5;
+    match.cornerKick = true;
+    match.decide = 0.6;
   });
 }
 
@@ -291,7 +324,7 @@ function movePlayers(dt) {
     const outfield = list.filter(p => p.pos !== "GK" && p !== match.owner);
     outfield.sort((p, q) => dist(p, b) - dist(q, b));
     const [chaser, cover] = outfield;
-    const chase = match.pause <= 0 && !match.shot && (!attacking || (!match.owner && !match.passTo));
+    const chase = match.pause <= 0 && !match.shot && !match.cross && (!attacking || (!match.owner && !match.passTo));
     // Height of our back line, in metres from our own goal, set by where the ball is
     const ballU = d * (b.x - ownGoalX(side));
     const tactics = tacticsFor(side);
@@ -318,6 +351,8 @@ function movePlayers(dt) {
         const v = Math.hypot(b.vx, b.vy) || 1, ux = b.vx / v, uy = b.vy / v;
         const along = clamp((p.x - b.x) * ux + (p.y - b.y) * uy, 0, v / BALL_DRAG);
         tx = b.x + ux * along; ty = b.y + uy * along; sprint = true;
+      } else if (p.run && match.t < p.run.until && match.pause <= 0) {
+        tx = p.run.x; ty = p.run.y; sprint = true; // a run in behind or an overlap
       } else if (chase && p === chaser) {
         tx = b.x; ty = b.y; sprint = true;
       } else if (!attacking && p === cover && match.pause <= 0) {
@@ -347,6 +382,23 @@ function movePlayers(dt) {
       const dx = tx - p.x, dy = ty - p.y, L = Math.hypot(dx, dy);
       if (L > 0.2) { const m = Math.min(L, speed * dt); p.x += (dx / L) * m; p.y += (dy / L) * m; }
     }
+    // Defending: the nearest free defender tracks each attacker making a run, staying goal-side of him
+    const trackers = new Map();
+    if (!attacking && match.pause <= 0) {
+      const free = list.filter(p => p.pos !== "GK" && p !== chaser);
+      for (const runner of squadList(otherSide(side)).filter(q => q.run && match.t < q.run.until)) {
+        if (!free.length) break;
+        free.sort((a, z) => dist(a, runner) - dist(z, runner));
+        trackers.set(free.shift(), runner);
+      }
+    }
+    for (const [p, runner] of trackers) {
+      const tx = runner.x - d * 1.5, ty = runner.y + (34 - runner.y) * 0.1;
+      const speed = (5.5 + attr(p, "pace") * 0.055), dx = tx - p.x, dy = ty - p.y, L = Math.hypot(dx, dy);
+      if (L > 0.2) { const m = Math.min(L, speed * dt); p.x += dx / L * m; p.y += dy / L * m; }
+    }
+    if (attacking && match.owner?.side === side && match.pause <= 0) startRuns(side, list, shape, dt);
+    else for (const p of list) p.run = null;
     // Keep teammates from bunching on top of each other
     for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
       const a = list[i], c = list[j], gap = dist(a, c);
@@ -370,6 +422,12 @@ function pickups() {
     if (d > 1.4) continue;
     let chance = 1;
     if (match.shot) chance = p.pos === "GK" ? 0 : 0.06; // outfield blocks; keepers are handled at the line
+    else if (!match.passTo && speed > 15) {
+      // A hard-hit loose ball (a clearance or a deflection): each player gets one go at controlling it
+      if (match.looseTried.has(p)) continue;
+      match.looseTried.add(p);
+      chance = 0.25;
+    }
     else if (match.passTo && p.side !== match.passTo.side) {
       // Each opponent gets one go at cutting out a pass, as it reaches them
       if (match.passTried.has(p)) continue;
@@ -380,7 +438,16 @@ function pickups() {
     if (Math.random() < chance && d < bestD) { best = p; bestD = d; }
   }
   if (!best) return;
-  if (match.shot && best.side !== match.shot.side) addEvent(`${minute()}' Blocked by ${best.name}.`);
+  if (match.shot && best.side !== match.shot.side) {
+    addEvent(`${minute()}' Blocked by ${best.name}.`);
+    const toward = dirOf(match.shot.side); // the way the shot was travelling
+    return Math.random() < 0.5
+      ? deflect(best, 8, 14, Math.atan2(gauss() * 1.2, toward)) // deflected on towards goal, often behind for a corner
+      : deflect(best, 8, 16); // ricochets anywhere
+  }
+  if (match.passTo && best.side !== match.passTo.side && Math.random() < 0.35) {
+    return deflect(best, speed * 0.4, speed * 0.7 + 2); // a stretching interception that just gets a touch
+  }
   giveBall(best);
 }
 
@@ -392,9 +459,39 @@ function tackles(dt) {
     if (o.cool > 0 || dist(o, c) > 1.6) continue;
     o.cool = 0.6;
     const win = clamp(0.35 * (attr(o, "defending") / attr(c, "dribbling")) ** 2, 0.05, 0.75);
-    if (Math.random() < win) { giveBall(o); c.cool = 0.8; return; }
+    if (Math.random() < win) {
+      c.cool = 0.8;
+      const byLine = Math.abs(c.y - 34) > 26;
+      if (Math.random() < (byLine ? 0.7 : 0.4)) deflect(o, 5, 11); else giveBall(o); // a poke away (usually out by the line), or a clean tackle
+      return;
+    }
   }
 }
+
+// Off the ball, attackers make runs in behind the defence and full-backs overlap down their wing
+const FULLBACKS = ["RB", "LB", "RWB", "LWB"];
+function startRuns(side, list, shape, dt) {
+  const d = dirOf(side), c = match.owner, cu = d * (c.x - ownGoalX(side));
+  for (const p of list) {
+    if (p === c || p.pos === "GK") continue;
+    if (p.run && match.t >= p.run.until) p.run = null;
+    if (p.run) continue;
+    const depth = d * (p.bx - ownGoalX(side)) - shape.ref;
+    const sameFlank = Math.sign(p.by - 34) === Math.sign(c.y - 34) && Math.abs(c.y - 34) > 10;
+    if (FULLBACKS.includes(p.pos) && sameFlank && cu > PITCH_L * 0.45 && Math.random() < 0.6 * dt) {
+      // Overlap: bomb on past the ball carrier, hugging the touchline
+      p.run = { x: clamp(c.x + d * 12, 3, PITCH_L - 3), y: p.by < 34 ? 3 : PITCH_W - 3, until: match.t + 2.2 };
+      match.tally.runs++;
+    } else if (depth > 14 && cu > PITCH_L * 0.35 && Math.random() < (depth > FORWARD_DEPTH ? 0.7 : 0.25) * dt) {
+      // Run in behind: attack the space beyond their last defender, angling towards goal
+      const x = clamp(shape.oppLineX + d * (6 + Math.random() * 7), 3, PITCH_L - 3);
+      const y = clamp(p.y + (34 - p.y) * 0.4 + gauss() * 5, 4, PITCH_W - 4);
+      p.run = { x, y, until: match.t + 1.8 };
+      match.tally.runs++;
+    }
+  }
+}
+function clearRuns() { for (const p of everyone()) p.run = null; }
 
 // ---------- decisions on the ball ----------
 function carrierThink(dt) {
@@ -406,9 +503,20 @@ function carrierThink(dt) {
   const d = dirOf(c.side), opp = squadList(otherSide(c.side)), mates = squadList(c.side).filter(p => p !== c);
   const gx = goalX(c.side), toGoal = Math.hypot(gx - c.x, 34 - c.y);
   const pressure = Math.min(...opp.map(o => dist(o, c)));
+  const u = d * (c.x - ownGoalX(c.side)); // metres from our own goal
+  const boxMates = mates.filter(m => Math.abs(gx - m.x) < 17 && Math.abs(m.y - 34) < 13 && m.pos !== "GK");
+
+  // Corners are whipped into the box
+  if (match.cornerKick) { match.cornerKick = false; if (boxMates.length) return cross(c, boxMates); }
+  // Wide in the final third with teammates in the box: get a cross in
+  const wideDeep = u > PITCH_L - 28 && Math.abs(c.y - 34) > 14;
+  if (wideDeep && boxMates.length && Math.random() < 0.35 + boxMates.length * 0.1 + (pressure < 3 ? 0.2 : 0)) return cross(c, boxMates);
+  // Under pressure in our own third with nothing on: clear it
+  const oppLineU = Math.min(...opp.filter(o => o.pos !== "GK").map(o => dirOf(o.side) * (o.x - ownGoalX(o.side))));
+  const oppLineX = ownGoalX(otherSide(c.side)) + dirOf(otherSide(c.side)) * oppLineU;
 
   if (toGoal < SHOOT_RANGE && Math.abs(34 - c.y) < 22 && c.pos !== "GK") {
-    const keen = ((SHOOT_RANGE - toGoal) / SHOOT_RANGE) * 1.1 + (pressure < 3 ? 0.2 : 0) + (attr(c, "shooting") - 60) / 250;
+    const keen = ((SHOOT_RANGE - toGoal) / SHOOT_RANGE) * 0.65 + (pressure < 3 ? 0.2 : 0) + (attr(c, "shooting") - 60) / 250;
     if (Math.random() < keen) return shoot(c);
   }
 
@@ -438,6 +546,27 @@ function carrierThink(dt) {
     if (L < 20 && lane > 2.5) score += keepItSimple; // a short, safe ball to a nearby teammate
     if (score > bestScore) { best = m; bestScore = score; }
   }
+
+  // Through balls: a pass into the space ahead of a teammate making a run in behind
+  let through = null, throughScore = -Infinity;
+  for (const m of mates) {
+    if (!m.run || match.t >= m.run.until) continue;
+    const L = Math.hypot(m.run.x - m.x, m.run.y - m.y) || 1;
+    const lead = Math.min(9, L);
+    const spot = { x: m.x + (m.run.x - m.x) / L * lead, y: m.y + (m.run.y - m.y) / L * lead };
+    const reach = dist(c, spot);
+    if (reach < 8 || reach > 40) continue;
+    const lane = Math.min(...opp.map(o => segDist(o, c, spot)));
+    const space = Math.min(...opp.map(o => dist(o, spot)));
+    const behind = d * (spot.x - oppLineX) > -1;
+    if (!behind || lane < 2 || space < 3) continue; // only a ball into space at or beyond their line
+    const score = Math.min(space, 8) + Math.min(lane, 5) * 1.2 + (rawAttr(c, "passing") - 70) / 5 + Math.random() * 3;
+    if (score > throughScore) { through = { m, spot }; throughScore = score; }
+  }
+  if (through && throughScore > bestScore + 1 && Math.random() < 0.5) return throughBall(c, through.m, through.spot);
+
+  // Pressed deep with no good pass: clear it long and wide
+  if (u < PITCH_L / 3 && pressure < 3.5 && c.pos !== "GK" && bestScore < 9 && Math.random() < 0.6) return clearance(c);
 
   const ahead = opp.filter(o => d * (o.x - c.x) > 0 && dist(o, c) < 10);
   const room = ahead.length ? Math.min(...ahead.map(o => dist(o, c))) : 10;
@@ -471,16 +600,87 @@ function pass(c, m) {
   match.passTried = new Set();
 }
 
-function shoot(c) {
+// A pass into space for a runner: struck so it arrives as they do
+function throughBall(c, m, spot) {
+  const b = state.ball, L = dist(c, spot);
+  const err = gauss() * (1 - attr(c, "passing") / 100) * 0.3;
+  const ang = Math.atan2(spot.y - c.y, spot.x - c.x) + err;
+  const v = Math.min(32, L * BALL_DRAG * 1.1 + 6);
+  release(c);
+  b.vx = Math.cos(ang) * v; b.vy = Math.sin(ang) * v;
+  match.passTo = m; match.passTried = new Set();
+  match.tally.throughBalls++;
+}
+// Hoof it clear: long, upfield and towards the wings, often out for a throw-in
+function clearance(c) {
+  const b = state.ball, d = dirOf(c.side);
+  const wide = Math.sign(c.y - 34) || (Math.random() < 0.5 ? -1 : 1);
+  const ang = Math.atan2(wide * (0.8 + Math.random() * 1.6), d); // towards the touchline more often than not
+  const v = 30 + Math.random() * 8;
+  release(c);
+  b.vx = Math.cos(ang) * v; b.vy = Math.sin(ang) * v;
+  match.passTo = null; match.looseTried = new Set();
+  match.tally.clearances++;
+}
+// A cross into the box. The ball is in the air, so nobody can cut it out until it drops near its target.
+function cross(c, targets) {
+  const b = state.ball, gx = goalX(c.side);
+  // A defender closing down the crosser can block it behind for a corner
+  const blocker = squadList(otherSide(c.side)).find(o => dist(o, c) < 2.5);
+  if (blocker && !match.cornerKick && Math.random() < 0.3) {
+    match.tally.crosses++;
+    release(c);
+    match.lastTouch = blocker.side; match.lastPlayer = blocker;
+    const b0 = state.ball, d = dirOf(c.side);
+    // straight out over the goal line beside the goal, so it can't drop to an attacker
+    b0.vx = d * 18; b0.vy = (Math.sign(c.y - 34) || 1) * 4;
+    match.passTo = null; match.shot = null; match.cross = null; match.noTouch = { p: blocker, t: 2 };
+    match.looseTried = new Set(everyone()); // nobody can control it before it goes out
+    return;
+  }
+  const m = targets.sort((a, z) => Math.abs(a.y - 34) + Math.abs(gx - a.x) * 0.5 - (Math.abs(z.y - 34) + Math.abs(gx - z.x) * 0.5))[0];
+  const skill = (100 - attr(c, "passing")) / 100;
+  const aim = { x: m.x + dirOf(c.side) * 1 + gauss() * (1 + skill * 6), y: m.y + gauss() * (1 + skill * 6) };
+  const L = dist(c, aim), ang = Math.atan2(aim.y - c.y, aim.x - c.x);
+  const v = Math.min(30, L * 0.9 + 10);
+  release(c);
+  b.vx = Math.cos(ang) * v; b.vy = Math.sin(ang) * v;
+  match.cross = { side: c.side, by: c, to: m, from: { x: c.x, y: c.y }, len: L, aim };
+  match.passTo = null;
+  match.tally.crosses++;
+}
+// While a cross is in the air, the target attacks the drop zone; when it lands the ball is contested
+function crossFlight() {
+  const k = match.cross, b = state.ball;
+  k.to.dx = k.aim.x; k.to.dy = k.aim.y;
+  const travelled = Math.hypot(b.x - k.from.x, b.y - k.from.y);
+  if (travelled < k.len - 1.5 && Math.hypot(b.vx, b.vy) > 5) return;
+  match.cross = null;
+  const defenders = otherSide(k.side), gk = keeperOf(defenders);
+  // The keeper comes for crosses dropping into the six-yard area
+  if (Math.abs(goalX(k.side) - b.x) < 6 && Math.abs(b.y - 34) < 10 && dist(gk, b) < 5 && Math.random() < 0.55) {
+    return giveBall(gk);
+  }
+  const contenders = everyone().filter(p => p.pos !== "GK" && dist(p, b) < 3);
+  if (!contenders.length) return; // nobody there: it runs on loose
+  const aerial = p => attr(p, "physical") + Math.random() * 30 - dist(p, b) * 4 + (p.side === k.side ? 2 : 0);
+  const winner = contenders.sort((a, z) => aerial(z) - aerial(a))[0];
+  if (winner.side === k.side) { giveBall(winner); return shoot(winner, true); } // header at goal
+  // Defender heads it clear, or under pressure glances it behind for a corner
+  const d = dirOf(defenders);
+  if (Math.random() < 0.35) deflect(winner, 8, 14, Math.atan2((Math.sign(b.y - 34) || 1) * (0.6 + Math.random()), -d * (0.4 + Math.random())));
+  else deflect(winner, 12, 20, Math.atan2(gauss() * 0.9, d));
+}
+function shoot(c, header = false) {
   const b = state.ball, gx = goalX(c.side);
   const aimY = 34 + (Math.random() * 2 - 1) * (GOAL_HALF - 0.6);
   const L = Math.hypot(gx - c.x, aimY - c.y);
-  const miss = gauss() * (0.3 + (100 - attr(c, "shooting")) / 300) * (3 + L * 0.18); // metres wide of the aim; skill narrows it a little
+  const miss = gauss() * (0.3 + (100 - attr(c, "shooting")) / 300) * (3 + L * 0.18) * (header ? 2 : 1); // metres wide of the aim; skill narrows it a little
   const ang = Math.atan2(aimY + miss - c.y, gx - c.x);
-  const v = 24 + attr(c, "shooting") / 12;
+  const v = header ? 16 + attr(c, "physical") / 15 : 24 + attr(c, "shooting") / 12;
   release(c);
   b.vx = Math.cos(ang) * v; b.vy = Math.sin(ang) * v;
-  match.shot = { side: c.side, by: c, dist: L, resolved: false };
+  match.shot = { side: c.side, by: c, dist: L, resolved: false, header };
   match.shots[c.side]++;
 }
 
